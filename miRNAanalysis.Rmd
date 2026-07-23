@@ -1,0 +1,1978 @@
+---
+title: "microRNA analysis placenta"
+author: "Carla Apaza"
+date: "2026-02-10"
+output: html_document
+---
+
+# Setup
+```{r}
+# clean workspace environment
+rm(list=ls())
+clearhistory <- function() {
+  write("", file=".blank")
+  loadhistory(".blank")
+  unlink(".blank")
+}
+clearhistory()
+```
+
+```{r}
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(writexl)
+  library(openxlsx)
+  library(ggplot2)
+  library(DESeq2)
+  library(edgeR)
+  library(ggrepel)
+  library(clusterProfiler)
+  library(org.Hs.eg.db)
+  library(ReactomePA)
+  library(AnnotationDbi)
+  library(msigdbr)
+  library(openxlsx)
+  library(readxl)
+  library(multiMiR)
+  library(dplyr)
+  library(stringr)
+  library(purrr)
+  library(igraph)
+  library(ggraph)
+  library(grid)
+  library(dorothea)
+  library(patchwork)
+  library(decoupleR)
+  library(dplyr)
+library(stringr)
+library(forcats)
+library(purrr)
+})
+```
+
+# Part 1: Get differentially expressed miRNA
+
+## 1. Load datasets
+```{r}
+counts_matrix <- read.xlsx("/Users/carlapzqrz/Desktop/miRNA/Readcountsagosto.xlsx")
+# counts_matrix[duplicated(counts_matrix[,1]) | duplicated(counts_matrix[,1], fromLast = TRUE), 1] # hay un duplicado miRNA vacío
+counts_matrix <- counts_matrix[counts_matrix[,1] != "hsa-miR-3180", ]
+rownames(counts_matrix) <- counts_matrix$X1
+counts_matrix$X1 <- NULL
+# counts_matrix <- counts_matrix[, colnames(counts_matrix) != "S668"]
+```
+
+```{r}
+sample_data <- read.xlsx("/Users/carlapzqrz/Desktop/miRNA/SAMPLE_DATA_TOTAL.xlsx")
+rownames(sample_data) <- sample_data$id
+sample_data <- sample_data[colnames(counts_matrix), , drop = FALSE]
+sample_data <- as.data.frame(sample_data)
+```
+
+```{r}
+cpm_counts <- cpm(counts_matrix)
+min_group <- min(table(sample_data$group))
+keep <- rowSums(cpm_counts > 1) >= min_group
+counts_matrix_f <- counts_matrix[keep, ]
+counts_matrix_f <- as.matrix(counts_matrix_f)
+storage.mode(counts_matrix_f) <- "integer"
+```
+
+```{r}
+dds_mir <- DESeqDataSetFromMatrix(
+  countData = counts_matrix_f,
+  colData   = sample_data,
+  design    = ~ batch + group
+)
+
+dds_mir <- DESeq(dds_mir)
+```
+
+## 2. Do DEG table
+```{r}
+alpha        <- 0.05
+lfc_thr      <- 1
+gene_col     <- "gene_id"
+
+res <- results(dds_mir, contrast = c("group", "T", "NT"))
+
+res_df <- as.data.frame(res) %>%
+    rownames_to_column("gene_id") %>%
+    mutate(
+      regulation = case_when(
+        !is.na(padj) & padj < 0.05 & log2FoldChange >  1 ~ "Upregulated",
+        !is.na(padj) & padj < 0.05 & log2FoldChange < -1 ~ "Downregulated",
+        TRUE                                             ~ "Not significant"
+      )
+    ) %>%
+    arrange(padj)
+
+write_xlsx(res_df, "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Tables/miRNA_DESeq_analysis.xlsx")
+```
+
+
+```{r}
+mir_to_label <- "hsa-miR-155-5p"
+
+volcano_df <- res_df %>%
+  mutate(
+    neglog10_padj = -log10(padj),
+    label = ifelse(gene_id == mir_to_label, gene_id, NA_character_)
+  )
+ 
+volcano <- ggplot(volcano_df, aes(x = log2FoldChange, y = neglog10_padj)) +
+  geom_point(aes(color = regulation), size = 3) +
+  geom_vline(xintercept = c(-lfc_thr, lfc_thr), 
+             linetype = "dashed", linewidth = 0.75 , alpha = 1) +
+  geom_hline(yintercept = -log10(alpha), 
+             linetype = "dashed", linewidth = 0.75, alpha = 1) +
+  geom_label_repel(
+    data = filter(volcano_df, gene_id == mir_to_label),
+    aes(label = label),
+    size = 5,
+    box.padding = 0.8,
+    point.padding = 0.8, 
+    nudge_y = 0.2, 
+    nudge_x = 0.1,
+    force = 5,
+    segment.color = "#d62828",
+    segment.size = 0.7,
+    min.segment.length = 0,
+    fill = "white",
+    color = "#d62828"
+  ) + 
+  scale_color_manual(
+    values = c(
+      "Upregulated" = "#d62828",
+      "Downregulated" = "#525174",
+      "Not significant" = "#b1a7a6"
+    )
+  ) +
+  coord_cartesian(xlim = c(-2, 2), ylim = c(0, 2.0)) +
+  labs(
+    x = "log2FoldChange",
+    y = "-log10(adjusted p-value)"
+  ) +
+  theme_bw(base_size = 20) +
+  guides(color = guide_legend(title = "Regulation")) + 
+  theme()
+
+volcano
+
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/Volcano_miR155.svg",
+  plot = volcano,
+  width = 7,
+  height = 5,
+  device = "svg"
+)
+```
+
+
+
+
+## Violin plot
+```{r}
+mirna_id <- "hsa-miR-155-5p"
+
+# Variance stabilizing transformation
+vsd_mir <- varianceStabilizingTransformation(dds_mir, blind = FALSE)
+vst_mat <- assay(vsd_mir)
+
+plot_df <- data.frame(
+  sample = colnames(vst_mat),
+  vst_expression = as.numeric(vst_mat[mirna_id, ]),
+  group = colData(dds_mir)$group
+)
+
+group_colors <- c(
+  "NT" = "#5496ce",
+  "T"  = "#dc6464"
+)
+
+group_labels <- c(
+  "NT" = "Non transmitting",
+  "T"  = "Transmitting"
+)
+
+plot_df <- plot_df %>%
+  mutate(
+    group = factor(group, levels = c("NT", "T")),
+    z_scaled_expression = as.numeric(scale(vst_expression))
+  )
+
+y_max <- max(plot_df$vst_expression, na.rm = TRUE)
+y_sig <- y_max + 0.25 * diff(range(plot_df$vst_expression, na.rm = TRUE))
+y_text <- y_max + 0.27 * diff(range(plot_df$vst_expression, na.rm = TRUE))
+
+p_mir155 <- ggplot(plot_df, aes(x = group, y = vst_expression, fill = group)) +
+  geom_violin(
+    trim = FALSE,
+    alpha = 0.65,
+    color = "black"
+  ) +
+  geom_boxplot(
+    width = 0.12,
+    fill = "white",
+    color = "black",
+    linewidth = 0.5,
+    outlier.shape = NA
+  ) +
+  geom_jitter(
+    aes(color = group),
+    width = 0.08,
+    size = 2.5,
+    alpha = 0.9,
+    show.legend = FALSE
+  ) +
+    geom_segment(
+    aes(x = 1, xend = 2, y = y_sig, yend = y_sig),
+    inherit.aes = FALSE,
+    linewidth = 0.5
+  ) +
+  annotate(
+    "text",
+    x = 1.5,
+    y = y_text,
+    label = "*",
+    size = 8
+  ) + 
+  scale_fill_manual(
+    values = group_colors,
+    labels = group_labels
+  ) +
+  scale_color_manual(
+    values = group_colors,
+    labels = group_labels
+  ) +
+  scale_x_discrete(
+    labels = group_labels
+  ) +
+  scale_y_continuous(
+    limits = c(6.75, 16.75),
+    breaks = c(8, 10, 12, 14, 16)
+  ) +
+  labs(
+    x = NULL,
+    y = "VST expression",
+    fill = "Group"
+  ) +
+  theme_bw(base_size = 20) +
+  theme(
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    ),
+    legend.position = "right",
+    strip.background = element_rect(
+      fill = "white",
+      color = NA
+    ))
+
+p_mir155
+
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Figures/miR155_zscaled_VST_expression.svg",
+  plot = p_mir155,
+  width = 7,
+  height = 5,
+  device = "svg"
+)
+```
+
+
+## 3. PCA of batch normalization
+```{r}
+vsd <- varianceStabilizingTransformation(dds_mir, blind=FALSE)
+mat <- assay(vsd)
+mat <- limma::removeBatchEffect(mat, vsd$batch)
+assay(vsd) <- mat
+counts_batch_corrected <- assay(vsd)
+```
+
+
+```{r}
+pca <- prcomp(t(assay(vsd)), scale. = FALSE)
+pc_scores <- as.data.frame(pca$x)
+pc_scores$sample <- rownames(pc_scores)
+
+df <- cbind(pc_scores, sample_data[rownames(pc_scores), ])
+```
+
+### check variance explained by batch
+```{r}
+percentVar <- (pca$sdev^2 / sum(pca$sdev^2)) * 100
+percentVar[1:2]
+
+fit_pc1 <- lm(PC1 ~ batch, data = df)
+fit_pc2 <- lm(PC2 ~ batch, data = df)
+
+summary(fit_pc1)$r.squared
+summary(fit_pc2)$r.squared
+
+r2_pc1 <- summary(fit_pc1)$r.squared * 100
+r2_pc2 <- summary(fit_pc2)$r.squared * 100
+
+r2_pc1
+r2_pc2
+```
+### Check for covariates
+```{r}
+pcs <- c("PC1", "PC2","PC3","PC4","PC5","PC6")
+num_vars <- c("age", "pregnancies", "alive")
+cat_vars <- c("group", "batch", "delivery", "newbornsex")
+
+df2 <- df %>%
+  mutate(
+    age = suppressWarnings(as.numeric(age)),
+    pregnancies = suppressWarnings(as.numeric(pregnancies)),
+    abortion = suppressWarnings(as.numeric(abortion)),
+    across(all_of(cat_vars), ~ as.factor(.x))
+  )
+
+test_numeric_pc <- function(data, var, pc) {
+  x <- data[[var]]
+  y <- data[[pc]]
+  ok <- complete.cases(x, y)
+  x <- x[ok]
+  y <- y[ok]
+  
+  if (length(x) < 3 || length(unique(x)) < 2 || length(unique(y)) < 2) {
+    return(data.frame(
+      variable = var,
+      PC = pc,
+      value = NA_real_,
+      pvalue = NA_real_,
+      type = "numeric"
+    ))
+  }
+  
+  ct <- cor.test(x, y, method = "pearson")
+  
+  data.frame(
+    variable = var,
+    PC = pc,
+    value = unname(ct$estimate),   # Pearson r
+    pvalue = ct$p.value,
+    type = "numeric"
+  )
+}
+
+test_categorical_pc <- function(data, var, pc) {
+  sub <- data %>%
+    dplyr::select(all_of(c(var, pc))) %>%
+    filter(complete.cases(.))
+  
+  if (nrow(sub) < 3 || nlevels(droplevels(sub[[var]])) < 2) {
+    return(data.frame(
+      variable = var,
+      PC = pc,
+      value = NA_real_,
+      pvalue = NA_real_,
+      type = "categorical"
+    ))
+  }
+  
+  sub[[var]] <- droplevels(sub[[var]])
+  
+  fit <- aov(reformulate(var, response = pc), data = sub)
+  an <- summary(fit)[[1]]
+  
+  ss_between <- an[1, "Sum Sq"]
+  ss_total <- sum(an[, "Sum Sq"], na.rm = TRUE)
+  eta2 <- ss_between / ss_total
+  pval <- an[1, "Pr(>F)"]
+  
+  data.frame(
+    variable = var,
+    PC = pc,
+    value = eta2,      # effect size
+    pvalue = pval,
+    type = "categorical"
+  )
+}
+res_num <- bind_rows(lapply(pcs, function(pc) {
+  bind_rows(lapply(num_vars, function(v) test_numeric_pc(df2, v, pc)))
+}))
+
+res_cat <- bind_rows(lapply(pcs, function(pc) {
+  bind_rows(lapply(cat_vars, function(v) test_categorical_pc(df2, v, pc)))
+}))
+
+cor_df <- bind_rows(res_num, res_cat)
+cor_df$padj <- p.adjust(cor_df$pvalue, method = "BH")
+clean_names <- c(
+  group = "Group",
+  batch = "Batch",
+  age = "Maternal age (years)",
+  pregnancies = "Number of pregnancies",
+  abortion = "Number of abortions",
+  alive = "Number of live births",
+  delivery = "Mode of delivery",
+  newbornsex = "Newborn sex"
+)
+
+cor_df <- cor_df %>%
+  mutate(
+    variable_clean = clean_names[variable],
+    sig = case_when(
+      padj < 0.001 ~ "***",
+      padj < 0.01  ~ "**",
+      padj < 0.05  ~ "*",
+      TRUE ~ ""
+    )
+  )
+```
+
+
+```{r}
+cor_num <- cor_df %>% filter(type == "numeric")
+cor_cat <- cor_df %>% filter(type == "categorical")
+p_num <- ggplot(cor_num, aes(x = PC, y = variable_clean, fill = value)) +
+  geom_tile(color = NA) +
+  geom_text(aes(label = sig), size = 5, color = "white", fontface = "bold") +
+  scale_fill_gradient2(
+    low = "#116eae",
+    mid = "white",
+    high = "#c5383d",
+    midpoint = 0,
+    limits = c(-1, 1),
+    na.value = "grey90",
+    name = "Pearson's r"
+  ) +
+  theme_bw(base_size = 16) +
+  labs(
+    x = "Principal Components",
+    y = "Numeric variables"
+  ) +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  theme(
+    panel.grid = element_blank(),
+    axis.ticks = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.8)
+  )
+
+p_num
+
+
+ggsave("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/Not_Corrected_num_PC_Heatmap.svg", 
+       p_num,
+       width = 6.75,
+       height = 3,
+       units = "in",
+       device = "svg")
+
+p_cat <- ggplot(cor_cat, aes(x = PC, y = variable_clean, fill = value)) +
+  geom_tile(color = NA) +
+  geom_text(aes(label = sig), size = 5, color = "white", fontface = "bold") +
+  scale_fill_gradient(
+    low = "white",
+    high = "#c5383d",
+    limits = c(0, 1),
+    na.value = "grey90",
+    name = expression(eta^2)
+  ) +
+  theme_bw(base_size = 16) +
+  labs(
+    x = "Principal Components",
+    y = "Categorical variables"
+  ) +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  theme(
+    panel.grid = element_blank(),
+    axis.ticks = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.8)
+  )
+
+p_cat
+ggsave("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/Not_Corrected_cat_PC_Heatmap.svg", 
+       p_cat,
+       width = 5.75,
+       height = 3,
+       units = "in",
+       device = "svg")
+
+```
+
+
+```{r}
+df$group_label <- recode(df$group,
+  "T" = "Transmitting",
+  "NT" = "Non-transmitting"
+)
+
+pca_mir <- ggplot(df, aes(PC1, PC2, color = group_label, label = NA)) +
+  stat_ellipse(aes(fill = group_label),
+               type = "t",
+               geom = "polygon",
+               alpha = 0.15,
+               color = NA,
+               level = 0.95) +
+  stat_ellipse(type = "t",
+               linewidth = 1.1,
+               level = 0.95) +
+  geom_point(size = 4) +
+  geom_text_repel(size = 4, max.overlaps = Inf) +
+  xlab(paste0("PC1: ", sprintf("%.2f", percentVar[1]), "%")) +
+  ylab(paste0("PC2: ", sprintf("%.2f", percentVar[2]), "%")) +
+  labs(color = "Group", fill = "Group") +
+  scale_color_manual(values = c(
+    "Transmitting" = "gray25",
+    "Non-transmitting" = "gray60"
+  )) +
+  scale_fill_manual(values = c(
+    "Transmitting" = "gray25",
+    "Non-transmitting" = "gray75"
+  )) +
+  theme_bw(base_size = 20)
+pca_mir
+ggsave("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/PCA_corrected.svg", 
+       pca_mir,
+       width = 6.5,
+       height = 4,
+       units = "in",
+       device = "svg")
+
+```
+
+
+
+## 4. Comparison RNASeq vs qPCR
+```{r}
+qpcr <- read.xlsx("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/qpcr_vs_rnaseq/dataqpcrmirnas.xlsx")
+
+rownames(qpcr) <- qpcr$microRNA
+qpcr$microRNA <- NULL
+
+qpcr <- as.matrix(qpcr)
+storage.mode(qpcr) <- "numeric"
+
+ref_mirs <- c("miR498", "miR375", "miR95")
+
+# Calcular Ct de referencia (media geométrica)
+# En Ct (escala log2), usar promedio es equivalente
+ref_ct <- colMeans(qpcr[ref_mirs, ])
+# ref_ct <- qpcr[c("miR95"), ]
+
+# Calcular ΔCt
+
+delta_ct <- sweep(qpcr, 2, ref_ct, "-")
+
+T_samples  <- grep("^T", colnames(delta_ct))
+NT_samples <- grep("^NT", colnames(delta_ct))
+
+mean_T  <- rowMeans(delta_ct[, T_samples])
+mean_NT <- rowMeans(delta_ct[, NT_samples])
+
+delta_delta_ct <- mean_T - mean_NT
+
+log2FC_qpcr <- -delta_delta_ct
+
+results_qpcr <- data.frame(
+  microRNA = rownames(qpcr),
+  log2FC_qPCR = log2FC_qpcr
+)
+
+write.xlsx(results_qpcr, "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/qpcr_vs_rnaseq/qPCR_log2FC_results.xlsx", rowNames = FALSE)
+
+results_qpcr
+```
+
+Comparison 
+```{r}
+results_qpcr$microRNA_formatted <- paste0(
+  "hsa-miR-",
+  sub("^miR", "", results_qpcr$microRNA)
+)
+
+res_df$microRNA_base <- sub("-[35]p$", "", res_df$gene_id)
+
+rnaseq_sub <- res_df[, c("microRNA_base", "gene_id", "log2FoldChange")]
+colnames(rnaseq_sub) <- c("microRNA_formatted", "gene_id", "log2FC_RNAseq")
+
+# merge both df
+df_compare <- merge(
+  x  = results_qpcr,
+  y  = rnaseq_sub,
+  by = "microRNA_formatted",
+  all = FALSE
+)
+
+rownames(df_compare) <- df_compare$gene_id
+df_compare$label_miRNA <- df_compare$gene_id
+```
+
+Didn't see any difference here
+```{r}
+cor_test <- cor.test(
+  df_compare$log2FC_qPCR,
+  df_compare$log2FC_RNAseq,
+  method = "pearson"
+)
+
+cor_test
+
+plot(df_compare$log2FC_qPCR,
+     df_compare$log2FC_RNAseq)
+abline(0,1,col="red")
+```
+
+```{r}
+head(df_compare)
+```
+
+```{r}
+p <- ggplot(df_compare, aes(x = log2FC_qPCR, y = log2FC_RNAseq)) +
+  geom_point(
+    aes(color = label_miRNA == "hsa-miR-155-5p"),
+    size = 3) +
+geom_hline(yintercept = 0, color = "grey75", linewidth = 1) +
+geom_vline(xintercept = 0, color = "grey75", linewidth = 1) +
+  geom_text(
+    data = subset(df_compare, label_miRNA == "hsa-miR-155-5p"),
+    aes(label = label_miRNA), color = "#c5383d", vjust = -1, size = 5) +
+  scale_color_manual(
+    values = c("FALSE" = "grey70", "TRUE" = "#c5383d"),
+    guide = "none"
+  ) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    color = "#c5383d",
+    linewidth = 1
+  ) +
+  coord_cartesian(
+    xlim = c(-4, 4),
+    ylim = c(-2, 2)
+  ) +
+  theme_bw(base_size = 20)
+
+p
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/results/plots/correlation.png",
+  plot = p,
+  width = 5.5,
+  height = 5.5,
+  dpi = 400
+)
+
+```
+
+
+# Part 2: miRNA target gene analysis
+
+## 1. Load datasets + filtering
+Load database
+```{r}
+placentome_db <- read.csv("../01_target_genes_filtered/database/TPM.GTEx.vs.placenta.more.than.0.TPM.csv")
+
+placenta_genes <- placentome_db %>%
+  dplyr::filter(Placenta >= 1 & Tau >= 0.5)
+
+placenta_ids <- unique(placenta_genes$hgnc_symbol)
+
+write.table(placenta_ids, file = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/01_target_genes_filtered/database/placenta_ids.txt", quote = F, row.names = F, col.names = F)
+
+write.table(placenta_ids, file = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/placenta_ids.txt", quote = F, row.names = F, col.names = F)
+```
+
+Get multiMiR databases
+```{r}
+get_mirna_gene_experiments <- function(mirna_id, table = "validated") {
+  res <- get_multimir(
+    mirna = mirna_id,
+    table = table,
+    org = "hsa",
+    legacy.out = FALSE
+  )
+
+  res@data %>%
+    as.data.frame() %>%
+    transmute(
+      miRNA = mirna_id,
+      gene  = target_symbol,
+      experiment = experiment
+    ) %>%
+    filter(!is.na(gene), gene != "") %>%
+    distinct() %>%
+    group_by(miRNA, gene) %>%
+    summarise(
+      experiments = paste(unique(experiment), collapse = "; "),
+      .groups = "drop"
+    )
+}
+
+#mirs <- c("hsa-miR-155-5p", "hsa-miR-187-3p", "hsa-miR-193a-5p", "hsa-miR-498")
+mirs <- c("hsa-miR-155-5p")
+
+mir_all_df <- bind_rows(lapply(mirs, get_mirna_gene_experiments))
+
+mir_all_df <- mir_all_df %>%
+  dplyr::mutate(
+    experiments = str_replace_all(experiments, "//", "; ")
+  )
+
+mir155_all <- mir_all_df %>% filter(miRNA == "hsa-miR-155-5p") %>% dplyr::select(gene, experiments)
+#mir187_all <- mir_all_df %>% filter(miRNA == "hsa-miR-187-3p") %>% dplyr::select(gene, experiments)
+#mir193a_all <- mir_all_df %>% filter(miRNA == "hsa-miR-193a-5p") %>% dplyr::select(gene, experiments)
+#mir498_all <- mir_all_df %>% filter(miRNA == "hsa-miR-498") %>% dplyr::select(gene, experiments)
+
+mir155_placenta <- mir155_all %>% filter(gene %in% placenta_ids)
+#mir187_placenta <- mir187_all %>% filter(gene %in% placenta_ids)
+#mir193a_placenta <- mir193a_all %>% filter(gene %in% placenta_ids)
+#mir498_placenta <- mir498_all %>% filter(gene %in% placenta_ids)
+```
+
+## No RNA-Seq, no qPCR validated experiments
+
+```{r}
+nrow(mir155_all) # 4406 genes w experimental evidence (including RNA-Seq, qPCR, RT-qPCR, Microarray)
+
+mir155_no_association_studies <- mir155_all %>%
+  mutate(
+    experiments = str_split(experiments, ";") %>%
+      map_chr(function(x) {
+        x_clean <- str_trim(x)
+
+        x_keep <- x_clean[!str_detect(
+          str_to_lower(x_clean),
+          "qrt[-–—]?pcr|qpcr|rna[- ]?seq|rnaseq|microarrays?|others?"
+          )]
+
+        # Volver a unir los experimentos restantes
+        paste(x_keep, collapse = "; ")
+      })
+  ) %>%
+  filter(experiments != "")
+
+nrow(mir155_no_association_studies) # 2895 genes w experimental evidence, excluding RNA-Seq/qPCR/RT-qPCR/Microarray
+
+
+nrow(mir155_placenta) # 3617 genes w experimental evidence, including RNA-Seq/qPCR/RT-qPCR/Microarray, IN PLACENTA
+
+mir155_placenta_no_association_studies <- mir155_no_association_studies %>%
+  filter(gene %in% placenta_ids)
+
+nrow(mir155_placenta_no_association_studies) # 2427 genes w experimental evidence IN PLACENTA, excluding RNA-Seq/qPCR/RT-qPCR/Microarray
+```
+
+
+Update database
+```{r}
+mir155_update <- readr::read_csv("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/00_target_genes/hsa-miR-155-5p.csv")
+#mir187_update  <- readr::read_csv("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/00_target_genes/hsa-miR-187-3p.csv")
+#mir193a_update <- readr::read_csv("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/00_target_genes/hsa-miR-193a-5p.csv")
+#mir498_update <- readr::read_csv("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/00_target_genes/hsa-mir-498.csv")
+
+high_conf_cols <- c(
+  "Reporter assay",
+  "Western blot",
+#  "qPCR", "NGS", "Microarray",
+  "CLIP-Seq",
+  "pSILAC")
+
+collapse_experiments <- function(df, exp_cols) {
+  
+  df %>%
+    rowwise() %>%
+    dplyr::mutate(
+      experiments = paste(
+        exp_cols[which(as.numeric(c_across(all_of(exp_cols))) != 0)],
+        collapse = "; "
+      )
+    ) %>%
+    ungroup() %>%
+    dplyr::select(gene = Target, experiments) %>%
+    filter(experiments != "") %>%
+    distinct()
+}
+
+mir155_exp <- collapse_experiments(mir155_update, high_conf_cols)
+#write_xlsx(mir155_exp, "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/01_target_genes_filtered/non_filtered_by_placenta_but_EXP_VALIDATED_mir155_exp")
+#mir187_exp <- collapse_experiments(mir187_update, high_conf_cols)
+#mir193a_exp <- collapse_experiments(mir193a_update, high_conf_cols)
+#mir498_exp <- collapse_experiments(mir498_update, high_conf_cols)
+
+mir155_placenta_additional  <- mir155_exp  %>% dplyr::filter(gene %in% placenta_ids)
+#mir187_placenta_additional  <- mir187_exp  %>% dplyr::filter(gene %in% placenta_ids)
+#mir193a_placenta_additional <- mir193a_exp %>% dplyr::filter(gene %in% placenta_ids)
+#mir498_placenta_additional <- mir498_exp %>% dplyr::filter(gene %in% placenta_ids)
+```
+
+Update with the 2025 database
+```{r}
+mir155_combined <- dplyr::bind_rows(mir155_no_association_studies, mir155_exp) %>%
+  group_by(gene) %>%
+  summarise(
+    experiments = paste(unique(experiments), collapse = "; "),
+    .groups = "drop"
+  )
+nrow(mir155_combined) # 2928 total genes w updated db
+
+mir155_combined_placenta <- mir155_combined  %>% dplyr::filter(gene %in% placenta_ids)
+nrow(mir155_combined_placenta) # 2435  genes in placenta w updated db
+# mir187_combined <- dplyr::bind_rows(mir187_all, mir187_exp) %>%
+#   group_by(gene) %>%
+#   summarise(
+#     experiments = paste(unique(experiments), collapse = "; "),
+#     .groups = "drop"
+#   )
+# mir187_combined_placenta <- mir187_combined  %>% dplyr::filter(gene %in% placenta_ids)
+# 
+# mir193a_combined <- dplyr::bind_rows(mir193a_all, mir193a_exp) %>%
+#   group_by(gene) %>%
+#   summarise(
+#     experiments = paste(unique(experiments), collapse = "; "),
+#     .groups = "drop"
+#   )
+# mir193a_combined_placenta <- mir193a_combined  %>% dplyr::filter(gene %in% placenta_ids)
+# 
+# mir498_combined <- dplyr::bind_rows(mir498_all, mir498_exp) %>%
+#   group_by(gene) %>%
+#   summarise(
+#     experiments = paste(unique(experiments), collapse = "; "),
+#     .groups = "drop"
+#   )
+# mir498_combined_placenta <- mir498_combined  %>% dplyr::filter(gene %in% placenta_ids)
+
+write.xlsx(mir155_combined_placenta, "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/01_target_genes_filtered/mir155_combined_placenta_FINAL.xlsx")
+```
+
+```{r}
+mir155_combined_placenta_status <- mir155_combined %>%
+  mutate(
+    `expressed in placenta?` = if_else(gene %in% placenta_ids, "yes", "no")
+  ) %>%
+  dplyr::select(gene, experiments, `expressed in placenta?`)
+write.xlsx(
+  mir155_combined_placenta_status,
+  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/TableS3.xlsx",
+  overwrite = TRUE
+)
+
+```
+
+
+
+```{r}
+count_evidence <- function(df) {
+  df %>%
+    tidyr::separate_rows(experiments, sep = ";\\s*") %>%
+    count(experiments, sort = TRUE)
+}
+
+mir155_evidence  <- count_evidence(mir155_combined_placenta)
+mir187_evidence  <- count_evidence(mir187_combined_placenta)
+mir193a_evidence <- count_evidence(mir193a_combined_placenta)
+mir498_evidence  <- count_evidence(mir498_combined_placenta)
+```
+
+
+```{r}
+outdir <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/01_target_genes_filtered"
+
+write.xlsx(mir155_combined, file = file.path(outdir, "mir155_combined.xlsx"))
+write.xlsx(mir187_combined, file = file.path(outdir, "mir187_combined.xlsx"))
+write.xlsx(mir193a_combined, file = file.path(outdir, "mir193a_combined.xlsx"))
+write.xlsx(mir498_combined, file = file.path(outdir, "mir498_combined.xlsx"))
+```
+
+
+## 2. Over representation analysis
+
+define background genes
+```{r}
+placenta_id <- placenta_genes$hgnc_symbol
+```
+
+
+MSigDB
+```{r}
+msig_all <- msigdbr(species = "Homo sapiens")
+table(msig_all$gs_collection_name)
+```
+
+
+```{r}
+outdir <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/02_gene_set_enrichment/MSigDB_final"
+outdir <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/Process"
+dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+
+mirna_sets <- list(
+  "hsa-miR-155-5p"  = mir155_combined_placenta$gene
+  # "hsa-miR-187-3p"  = mir187_combined_placenta$gene,
+  # "hsa-miR-193a-5p" = mir193a_combined_placenta$gene,
+  # "hsa-miR-498" = mir498_combined_placenta$gene
+)
+
+selected_collections <- c(
+  "Hallmark",
+  "GO Biological Process",
+  "GO Cellular Component",
+  "GO Molecular Function",
+  "Reactome Pathways")
+
+msig_sel <- msig_all %>%
+  filter(gs_collection_name %in% selected_collections) %>%
+  dplyr::select(gs_collection_name, gs_name, gene_symbol) %>%
+  distinct() %>%
+  filter(!is.na(gene_symbol))
+
+#check
+table(msig_sel$gs_collection_name)
+```
+
+```{r}
+msig <- msigdbr::msigdbr(species = "Homo sapiens", collection = "C5")
+
+gene_sets <- msig %>%
+  dplyr::select(gs_name, gene_symbol, gs_collection_name, gs_description) %>%
+  distinct()
+
+gene_sets_TERM2GENE <- gene_sets %>% dplyr::select(gs_name, gene_symbol)
+
+gene_sets_unique <- gene_sets %>%
+  dplyr::select(gs_name, gs_description) %>%
+  mutate(gs_description = na_if(gs_description, "")) %>%
+  group_by(gs_name) %>%
+  summarise(
+    gs_description = gs_description[which(!is.na(gs_description))[1]],
+    .groups = "drop"
+  )
+
+universe_id <- unique(placenta_id)
+```
+
+```{r}
+genes_interest <- unique(na.omit(mir155_combined_placenta$gene))
+universe_genes <- unique(na.omit(universe_id))
+
+term2gene <- gene_sets_TERM2GENE %>%
+  dplyr::select(gs_name, gene_symbol) %>%
+  distinct() %>%
+  filter(!is.na(gs_name), !is.na(gene_symbol))
+
+ora_res <- enricher(
+  gene = genes_interest,
+  universe = universe_genes,
+  TERM2GENE = term2gene,
+  pvalueCutoff = 0.05,
+  qvalueCutoff = 0.05
+)
+
+ora_df <- as.data.frame(ora_res)
+
+# Add gene ratio as numeric if desired
+if (nrow(ora_df) > 0) {
+  ora_df <- ora_df %>%
+    mutate(
+      GeneRatio_num = sapply(GeneRatio, function(x) {
+        parts <- strsplit(x, "/")[[1]]
+        as.numeric(parts[1]) / as.numeric(parts[2])
+      }),
+      BgRatio_num = sapply(BgRatio, function(x) {
+        parts <- strsplit(x, "/")[[1]]
+        as.numeric(parts[1]) / as.numeric(parts[2])
+      })
+    ) %>%
+    arrange(p.adjust, pvalue)
+}
+
+```
+
+```{r}
+outdir <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-gsea"
+dir.create(outdir)
+
+run_ora <- function(gene_id, universe_id, term2gene) {
+  enricher(
+    gene          = unique(gene_id),
+    universe      = unique(universe_id),
+    TERM2GENE     = term2gene,
+    pAdjustMethod = "BH",
+    qvalueCutoff = 0.25,
+    pvalueCutoff  = 0.05)}
+
+summary_rows <- list()
+
+for (mir in names(mirna_sets)) {
+
+  genes <- unique(mirna_sets[[mir]])
+  mir_results <- list() 
+
+  for (coll in selected_collections) {
+
+    term2gene <- msig_sel %>%
+      filter(gs_collection_name == coll) %>%
+      transmute(term = gs_name, gene = gene_symbol) %>%
+      distinct()
+
+    ora <- run_ora(genes, placenta_id, term2gene)
+    ora_df <- as.data.frame(ora)
+
+    # añade etiquetas de procedencia
+    if (nrow(ora_df) > 0) {
+      ora_df <- ora_df %>%
+        mutate(
+          miRNA = mir,
+          collection = coll
+        ) %>%
+        relocate(miRNA, collection)
+    } else {
+      # tabla vacía consistente (para que bind_rows no falle)
+      ora_df <- tibble(
+        miRNA = mir,
+        collection = coll,
+        ID = character(),
+        Description = character(),
+        GeneRatio = character(),
+        BgRatio = character(),
+        pvalue = numeric(),
+        p.adjust = numeric(),
+        qvalue = numeric(),
+        geneID = character(),
+        Count = integer()
+      )
+    }
+
+    mir_results[[coll]] <- ora_df
+
+    # summary row (por colección)
+    summary_rows[[paste(mir, coll, sep="__")]] <- tibble(
+      miRNA = mir,
+      collection = coll,
+      n_input_genes = length(unique(genes)),
+      n_terms_tested = n_distinct(term2gene$term),
+      n_hits = nrow(ora_df)
+    )
+  }
+
+  # ---- unir TODO para este miRNA en un solo df ----
+  mir_all_df <- bind_rows(mir_results)
+
+  # ---- guardar UN SOLO EXCEL por miRNA ----
+  outfile <- file.path(outdir, paste0(mir, "_ORA_all_collections.xlsx"))
+
+  write_xlsx(
+    list(
+      results = mir_all_df,
+      summary = bind_rows(summary_rows) %>% filter(miRNA == mir)
+    ),
+    path = outfile
+  )
+
+  message("[OK] Guardado: ", outfile)
+}
+
+summary_tbl <- bind_rows(summary_rows)
+write_xlsx(summary_tbl, file.path(outdir, "summary_ORA.xlsx"))
+
+summary_tbl
+```
+
+legible names
+```{r}
+indir  <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-gsea"
+outdir <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-ora_clean"
+
+dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+
+indir <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/Process"
+outdir <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/Process"
+clean_msig_term <- function(x) {
+  x %>%
+    str_replace_all("^\\s+|\\s+$", "") %>%  
+    str_remove("^(GOBP|GOMF|GOCC|REACTOME|HALLMARK)_") %>%
+    str_replace_all("_", " ")
+  }
+
+read_and_clean_one <- function(path) {
+  df <- readxl::read_xlsx(path) %>% as.data.frame()
+  term_col <- if ("ID" %in% colnames(df)) "ID"
+              else if ("Description" %in% colnames(df)) "Description"
+              else NA_character_
+  df %>%
+    mutate(
+      Description_clean = clean_msig_term(.data[[term_col]])
+    )
+}
+
+#files <- c("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-gsea/hsa-miR-155-5p_ORA_all_collections.xlsx", "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-gsea/hsa-miR-187-3p_ORA_all_collections.xlsx","/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-gsea/hsa-miR-193a-5p_ORA_all_collections.xlsx")
+
+files <- c("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/Process/hsa-miR-155-5p_ORA_all_collections.xlsx")
+purrr::walk(files, function(f) {
+
+  cleaned <- read_and_clean_one(f)
+
+  outpath <- file.path(outdir, basename(f))  # MISMO nombre
+  openxlsx::write.xlsx(cleaned, outpath, overwrite = TRUE)
+
+  message("OK: ", basename(f))
+})
+```
+
+filtering
+```{r}
+ora_155 <- read_xlsx(
+#  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-ora_clean/hsa-miR-155-5p_ORA_all_collections.xlsx"
+  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/Process/hsa-miR-155-5p_ORA_all_collections.xlsx"
+) %>%
+  mutate(across(
+    c(pvalue, p.adjust, qvalue, Count),
+    ~ readr::parse_double(as.character(.x))
+  ))
+
+# 
+# ora_187 <- read_xlsx(
+#   "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-ora_clean/hsa-miR-187-3p_ORA_all_collections.xlsx"
+# ) %>%
+#   mutate(across(
+#     c(pvalue, p.adjust, qvalue, Count),
+#     ~ readr::parse_double(as.character(.x))
+#   ))
+# 
+# ora_193a <- read_xlsx(
+#   "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/14-02-26-ora_clean/hsa-miR-193a-5p_ORA_all_collections.xlsx"
+# ) %>%
+#   mutate(across(
+#     c(pvalue, p.adjust, qvalue, Count),
+#     ~ readr::parse_double(as.character(.x))
+#   ))
+
+ora_list <- list(
+  mir155  = ora_155
+  # mir187  = ora_187,
+  # mir193a = ora_193a
+)
+```
+
+```{r}
+ratio_to_num <- function(x) {
+  x <- as.character(x)
+  parts <- str_split(x, "/", simplify = TRUE)
+  as.numeric(parts[, 1]) / as.numeric(parts[, 2])
+}
+```
+
+```{r}
+ora_all <- read_xlsx(
+#  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/04_geneset_clusters/14-02-26-clusters/hsa-miR-155-5p_ORA_all_collections_clusters.xlsx"
+  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/Process/hsa-miR-155-5p_ORA_all_collections_clusters.xlsx") %>%
+  mutate(
+    p.adjust = readr::parse_double(as.character(`p.adjust`)),
+    pvalue   = readr::parse_double(as.character(pvalue)),
+    qvalue   = readr::parse_double(as.character(qvalue)),
+    Count    = as.numeric(Count),
+
+    GeneRatio_num = ratio_to_num(GeneRatio),
+    BgRatio_num   = ratio_to_num(BgRatio),
+
+    FoldEnrichment = GeneRatio_num / BgRatio_num,
+    neglogFDR = -log10(p.adjust),
+    Description_clean = str_remove(Description_clean, "\\s+(up|dn)$")
+  ) %>%
+  filter(!is.na(p.adjust), !is.na(GeneRatio_num))
+
+ora_all <- ora_all %>%
+  mutate(
+    Description_clean = str_remove(
+      Description_clean,
+      regex("^POSITIVE\\s+", ignore_case = TRUE)
+    )
+  ) %>%
+    mutate(
+    Description_clean = str_remove(
+      Description_clean,
+      regex("^NEGATIVE\\s+", ignore_case = TRUE)
+    )
+  )
+
+
+ora_top <- ora_all %>%
+  filter(qvalue < 0.05) %>%
+  distinct(collection, Description_clean, .keep_all = TRUE) %>%
+  group_by(collection) %>%
+  arrange(p.adjust, desc(FoldEnrichment), .by_group = TRUE) %>%
+  ungroup() %>%
+  mutate(
+    Description_clean = fct_reorder(Description_clean, FoldEnrichment)
+  )
+
+#write_xlsx(ora_top, "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Tables/mir155_0.001.xlsx")
+write_xlsx(ora_top, "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Table/Process/mir155_clusters_qvalue0.05.xlsx")
+
+```
+
+```{r}
+ora_12 <- ora_all %>%
+  filter(cluster_id == 12) %>%
+  distinct(collection, Description_clean, .keep_all = TRUE) %>%
+  group_by(collection) %>%
+  dplyr::mutate(
+    Description_clean = stringr::str_to_sentence(Description_clean)
+  ) %>%
+  arrange(p.adjust, desc(FoldEnrichment), .by_group = TRUE) %>%
+  ungroup() %>%
+  mutate(
+    Description_clean = fct_reorder(Description_clean, FoldEnrichment)
+  )
+```
+
+```{r}
+ora_8_9_20 <- ora_all %>%
+  dplyr::filter(
+    cluster_id %in% c(8,9,20)
+#    !collection %in% c("Reactome Pathways", "Hallmark")
+  ) %>%
+  distinct(collection, Description_clean, .keep_all = TRUE) %>%
+  group_by(collection) %>%
+  dplyr::mutate(
+    Description_clean = stringr::str_to_sentence(Description_clean)
+  ) %>%
+  arrange(p.adjust, desc(FoldEnrichment), .by_group = TRUE) %>%
+  ungroup() %>%
+  mutate(
+    Description_clean = fct_reorder(Description_clean, FoldEnrichment)
+  )
+```
+
+```{r}
+# join both tables
+ora_12_plot <- ora_12 %>%
+  mutate(Cluster = "Cluster 12") %>%
+  dplyr::select(FoldEnrichment, Description_clean, neglogFDR, Count, Cluster)
+
+ora_8_9_20_plot <- ora_8_9_20 %>%
+  mutate(Cluster = "Cluster 8, 9 and 20") %>%
+  dplyr::select(FoldEnrichment, Description_clean, neglogFDR, Count, Cluster)
+
+ora_plot_df <- bind_rows(ora_12_plot, ora_8_9_20_plot)
+ora_plot_df <- ora_plot_df %>%
+  mutate(Cluster = factor(Cluster, levels = c("Cluster 12", "Cluster 8, 9 and 20")))
+
+```
+
+```{r}
+
+# Función para poner solo la primera letra en mayúscula
+sentence_case <- function(x) {
+  x <- str_to_lower(x)
+  str_replace(x, "^([a-z])", ~ str_to_upper(.x))
+}
+
+ora_plot_df_clean <- ora_plot_df %>%
+  mutate(
+    Description_clean = as.character(Description_clean),
+    Description_clean = str_replace(Description_clean, "^Regulation of\\s+", ""),
+    Description_clean = str_trim(Description_clean),
+    Description_clean = sentence_case(Description_clean),
+    Description_clean = str_replace(
+      Description_clean,
+      "Intrinsic apoptotic signaling pathway in response to oxidative stress",
+      "Intrinsic apoptotic signaling pathway\nin response to oxidative stress"
+    )
+  ) %>%
+  group_by(Cluster, Description_clean) %>%
+  slice_max(order_by = neglogFDR, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  group_by(Cluster) %>%
+  ungroup() %>%
+  arrange(desc(FoldEnrichment)) %>%
+  mutate(
+    Description_clean = factor(Description_clean, levels = unique(Description_clean))
+  )
+```
+
+```{r}
+#filtered_ora <- read.xlsx("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Tables/mir155_0.001.xlsx")
+```
+
+```{r}
+p <- ggplot(
+  ora_plot_df_clean,
+  aes(
+    x    = FoldEnrichment,
+    y    = reorder(Description_clean, FoldEnrichment),
+    fill = neglogFDR,
+    size = Count
+  )
+) +
+  geom_point(shape = 21, color = "black", alpha = 0.9) +
+  facet_wrap(~Cluster, scales = "free_y", ncol = 2) +
+  scale_x_continuous(
+  breaks = seq(1, 3, by = 0.5)
+) +
+coord_cartesian(xlim = c(1, 3)) +
+  scale_size_continuous(
+    name = "Count"
+  ) +
+  scale_fill_gradientn(
+    colors = c("#dc6464", "#f29742", "#e9c54f"),
+    name = "-log10FDR"
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    panel.background = element_rect(fill = "white"),
+    axis.text.x      = element_text(color = "#333333"),
+    axis.text.y      = element_text(color = "#333333"),
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 14, color = "#333333"),
+    axis.title       = element_text()
+  ) +
+  labs(
+    x = "FoldEnrichment",
+    y = NULL
+  )
+
+p
+
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/DotPlots/mir155_cadherin_clusters.svg",
+  plot = p,
+  width = 6.5,
+  height = 5,
+  device = "svg"
+)
+
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Figures/Fig2.svg",
+  plot = p,
+  width = 11,
+  height = 6,
+  device = "svg"
+)
+
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Paper2/Figures/Fig2.png",
+  plot = p,
+  width = 11,
+  height = 6,
+  device = "png",
+  dpi = 400
+)
+```
+
+### cadherin clusters
+```{r}
+read_ora_file <- function(path) {
+  read_xlsx(path) %>%
+    mutate(
+      p.adjust = readr::parse_double(as.character(`p.adjust`)),
+      pvalue   = readr::parse_double(as.character(pvalue)),
+      qvalue   = readr::parse_double(as.character(qvalue)),
+      Count    = as.numeric(Count),
+      GeneRatio_num = ratio_to_num(GeneRatio),
+      BgRatio_num   = ratio_to_num(BgRatio),
+      FoldEnrichment = GeneRatio_num / BgRatio_num,
+      neglogFDR = -log10(p.adjust),
+      Description_clean = as.character(Description_clean),
+      Description_clean = str_remove(Description_clean, "\\s+(up|dn)$"),
+      Description_clean = str_remove(Description_clean, regex("^POSITIVE\\s+", ignore_case = TRUE)),
+      Description_clean = str_remove(Description_clean, regex("^NEGATIVE\\s+", ignore_case = TRUE)),
+      Description_clean = str_replace(Description_clean, "^Regulation of\\s+", ""),
+      Description_clean = str_trim(Description_clean),
+      Description_clean = stringr::str_to_sentence(Description_clean)
+    ) %>%
+    filter(!is.na(p.adjust), !is.na(GeneRatio_num), !is.na(BgRatio_num))
+}
+
+extract_cluster_terms <- function(df, cluster_number, mirna_label) {
+  df %>%
+    filter(cluster_id == cluster_number) %>%
+    distinct(collection, Description_clean, .keep_all = TRUE) %>%
+    arrange(p.adjust, desc(FoldEnrichment)) %>%
+    group_by(Description_clean) %>%
+    slice_max(order_by = neglogFDR, n = 1, with_ties = FALSE) %>%
+    ungroup() %>%
+    mutate(Cluster = mirna_label) %>%
+    dplyr::select(FoldEnrichment, Description_clean, neglogFDR, Count, geneID, Cluster)
+}
+
+path_155  <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/04_geneset_clusters/14-02-26-clusters/hsa-miR-155-5p_ORA_all_collections_clusters.xlsx"
+path_187  <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/04_geneset_clusters/14-02-26-clusters/hsa-miR-187-3p_ORA_all_collections_clusters.xlsx"
+path_193a <- "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/04_geneset_clusters/14-02-26-clusters/hsa-miR-193a-5p_ORA_all_collections_clusters.xlsx"
+
+ora_155  <- read_ora_file(path_155)
+ora_187  <- read_ora_file(path_187)
+ora_193a <- read_ora_file(path_193a)
+
+cluster_155  <- 4
+cluster_187  <- 3
+cluster_193a <- 4
+
+ora_155_plot <- extract_cluster_terms(
+  df = ora_155,
+  cluster_number = cluster_155,
+  mirna_label = "hsa-miR-155-5p"
+)
+
+ora_187_plot <- extract_cluster_terms(
+  df = ora_187,
+  cluster_number = cluster_187,
+  mirna_label = "hsa-miR-187-3p"
+)
+
+ora_193a_plot <- extract_cluster_terms(
+  df = ora_193a,
+  cluster_number = cluster_193a,
+  mirna_label = "hsa-miR-193a-5p"
+)
+
+ora_plot_df <- bind_rows(
+  ora_155_plot,
+  ora_187_plot,
+  ora_193a_plot
+)
+
+ora_plot_df_clean <- ora_plot_df %>%
+  group_by(Cluster, Description_clean) %>%
+  slice_max(order_by = neglogFDR, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  arrange(desc(FoldEnrichment)) %>%
+  mutate(
+    Description_clean = factor(Description_clean, levels = unique(Description_clean)),
+    Cluster = factor(
+      Cluster,
+      levels = c("hsa-miR-155-5p", "hsa-miR-187-3p", "hsa-miR-193a-5p")
+    )
+  )
+
+library(tidytext)
+ora_plot_df_clean <- ora_plot_df %>%
+  group_by(Cluster, Description_clean) %>%
+  slice_max(order_by = neglogFDR, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(
+    Cluster = factor(
+      Cluster,
+      levels = c("hsa-miR-155-5p", "hsa-miR-187-3p", "hsa-miR-193a-5p")
+    ),
+    Description_clean = tidytext::reorder_within(
+      Description_clean,
+      FoldEnrichment,
+      Cluster,
+      .fun = max,
+      desc = TRUE
+    )
+  )
+
+p <- ggplot(
+  ora_plot_df_clean,
+  aes(
+    x    = FoldEnrichment,
+    y    = Description_clean,
+    fill = neglogFDR,
+    size = Count
+  )
+) +
+  geom_point(shape = 21, color = "black", alpha = 0.9) +
+  facet_wrap(~Cluster, scales = "free_y", ncol = 1) +
+  scale_y_reordered() +
+  scale_size_continuous(
+    range = c(2, 8),
+    name = "Count"
+  ) +
+  scale_fill_gradientn(
+    colors = c("#dc6464", "#f29742", "#e9c54f"),
+    name = "-log10FDR"
+  ) +
+  theme_bw(base_size = 18) +
+  theme(
+    panel.background = element_rect(fill = "white"),
+    axis.text.x      = element_text(color = "#333333"),
+    axis.text.y      = element_text(color = "#333333"),
+    strip.background = element_blank(),
+    strip.text       = element_text(size = 16, color = "#333333"),
+    axis.title       = element_text()
+  ) +
+  labs(
+    x = "FoldEnrichment",
+    y = NULL
+  )
+
+p
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/DotPlots/all_cadherin_clusters.svg",
+  plot = p,
+  width = 6.75,
+  height = 9,
+  device = "svg"
+)
+
+```
+
+### check common genes
+```{r}
+genes_long <- ora_plot_df_clean %>%
+  dplyr::select(Cluster, Description_clean, geneID) %>%
+  tidyr::separate_rows(geneID, sep = "/")
+
+common_genes <- genes_long %>%
+  distinct(Cluster, geneID) %>%
+  dplyr::count(geneID, name = "n_clusters") %>%
+  filter(n_clusters == dplyr::n_distinct(genes_long$Cluster)) %>%
+  arrange(geneID)
+
+common_genes
+```
+
+
+# Part 3: See if there is a consistent pattern of miRNA activation
+```{r}
+mir_df <- read_excel("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/results/tables/miRNA_DESeq_analysis.xlsx")
+gene_df <- read_excel("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/results/Annotated_Results_DESeq2_TransmVsNT_PC (1).xlsx")
+colnames(mir_df)
+colnames(gene_df)
+
+#mir155_res <- mir_df %>%
+#  filter(grepl("hsa-miR-155-5p", gene_id, ignore.case = TRUE))
+
+mir155_res <- get_multimir(
+  mirna = "hsa-miR-155-5p",
+  org = "hsa",
+  legacy.out = F,
+  table = "all"
+)
+mir155_res_df <- as.data.frame(mir155_res@data)
+targets_mir155 <- mir155_res_df[,4] %>% unique()
+
+gene_df <- gene_df %>%
+  mutate(
+    regulation = case_when(
+      padj < 0.05 & log2FoldChange > 1 ~ "Up",
+      padj < 0.05 & log2FoldChange < -1 ~ "Down",
+      TRUE ~ "NS"
+    )
+  )
+
+mir155_targets_sig <- gene_df %>%
+  dplyr::filter(
+    hgnc_symbol %in% targets_mir155,
+    padj < 0.05,
+    abs(log2FoldChange) > 1
+  )
+
+all_genes_sig <- gene_df %>%
+  dplyr::filter(
+    padj < 0.05,
+    abs(log2FoldChange) > 1
+  )
+```
+
+### Direction of target genes of hsa-miR-155-5p
+```{r}
+alpha <- 0.05
+lfc_thr <- 1
+
+volcano_df <- gene_df %>%
+  mutate(
+    gene = hgnc_symbol,
+    neglog10_padj = -log10(padj),
+    is_target = gene %in% targets_mir155,
+    pass = !is.na(padj) & !is.na(log2FoldChange) & padj < alpha & abs(log2FoldChange) >= lfc_thr,
+    point_group = case_when(
+      pass & is_target & log2FoldChange > 0  ~ "hsa-miR-155-5p target (up)",
+      pass & is_target & log2FoldChange < 0  ~ "hsa-miR-155-5p target (down)",
+      pass                                   ~ "Significant, non-target",
+      TRUE                                   ~ "Not significant"
+    )
+  )
+```
+
+
+```{r}
+volcano <- ggplot(volcano_df, aes(x = log2FoldChange, y = neglog10_padj)) +
+  geom_point(
+    data = dplyr::filter(volcano_df, point_group %in% c("Not significant", "Significant, non-target")),
+    aes(color = point_group),
+    size = 3,
+    alpha = 0.75
+  ) +
+  geom_point(
+    data = dplyr::filter(volcano_df, point_group %in% c("hsa-miR-155-5p target (up)", "hsa-miR-155-5p target (down)")),
+    aes(color = point_group),
+    size = 3,
+    alpha = 0.9
+  ) +
+  geom_vline(
+    xintercept = c(-lfc_thr, lfc_thr),
+    linetype = "dashed",
+    linewidth = 0.75
+  ) +
+  geom_hline(
+    yintercept = -log10(alpha),
+    linetype = "dashed",
+    linewidth = 0.75
+  ) +
+  scale_color_manual(
+    values = c(
+      "hsa-miR-155-5p target (up)" = "#d62828",
+      "hsa-miR-155-5p target (down)" = "#525174",
+      "Significant, non-target" = "grey65",
+      "Not significant" = "grey85"
+    )
+  ) +
+  labs(
+    x = "log2FoldChange",
+    y = "-log10(adjusted p-value)",
+    color = NULL
+  ) +
+  theme_bw(base_size = 20) +
+    geom_label_repel(
+    data = filter(volcano_df, hgnc_symbol == "GATA3"),
+    aes(label =  "GATA3"),
+    size = 5,
+    box.padding = 0.8,
+    point.padding = 0.8, 
+    nudge_y = 1, 
+    nudge_x = -1,
+    force = 5,
+    segment.color = "#525174",
+    segment.size = 0.7,
+    min.segment.length = 0,
+    fill = "white",
+    color = "#525174"
+  )  + 
+  coord_cartesian(xlim = c(-5, 5), ylim = c(0, 4.0))
+
+
+volcano
+ggsave(
+  filename = "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/Volcano_Gutierrez_targets.svg",
+  plot = volcano,
+  width = 8,
+  height = 4.5,
+  device = "svg"
+)
+
+```
+
+¿Es sorprendente encontrar 143 dianas de miR-155-5p entre 296 DEGs, dado el tamaño del universo?"
+q = 143 - 1 → genes diana de miR-155-5p que son DEG (el solapamiento observado)
+m = 2435 → total de dianas de miR-155-5p expresadas en placenta (lo que filtraste con TPM y Tau)
+k = 296 → total de DEGs en el dataset de Gutierrez et al.
+n = background_size - 2435 → genes expresados en placenta que NO son dianas de miR-155-5p
+```{r}
+background_size <- length(placenta_ids)
+phyper(q = 143 - 1,
+       m = 2435,
+       n = background_size - 2435,
+       k = 296,
+       lower.tail = FALSE)
+
+# Tabla de contingencia
+a <- 143        # dianas DE miR-155-5p que son DEG
+b <- 296 - 143  # DEGs que NO son dianas
+c <- 2435 - 143 # dianas que NO son DEG
+d <- background_size - a - b - c  # resto del universo
+
+odds_ratio <- (a * d) / (b * c)
+odds_ratio
+```
+
+## 3. TF analysis
+
+```{r}
+tf_db <- read.xlsx("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/results/tables/DatabaseExtract_v_1.01.xlsx")
+tf_only <- tf_db %>%
+  filter(`Is.TF?` == "Yes")
+mir155_TFs <- mir155_consistent %>%
+  filter(hgnc_symbol %in% tf_only$HGNC.symbol)
+```
+
+
+```{r}
+mat <- gene_df %>%
+  dplyr::select(hgnc_symbol, stat) %>%
+  filter(!is.na(hgnc_symbol), !is.na(stat)) %>%
+  distinct(hgnc_symbol, .keep_all = TRUE)
+
+mat_vec <- mat$stat
+names(mat_vec) <- mat$hgnc_symbol
+
+mat <- as.matrix(mat_vec)
+colnames(mat) <- "contrast_stat"
+mat
+
+data(dorothea_hs, package = "dorothea")
+
+regulons <- dorothea_hs %>%
+  filter(confidence %in% c("A","B","C"))
+
+network <- regulons %>%
+  dplyr::select(
+    source = tf,
+    target = target,
+    mor = mor
+  )
+```
+
+```{r}
+res_ulm <- decoupleR::run_ulm(mat = mat, 
+                                 network = network, 
+                                 .source = 'source', 
+                                 .target = 'target', 
+                               .mor = 'mor',
+                                 minsize = 0)
+
+df_plot <- res_ulm %>%
+  filter(statistic == "ulm") %>%
+  mutate(
+    FDR = p.adjust(p_value, method = "BH")
+  ) %>%
+  mutate(
+    neglogFDR = -log10(FDR),
+    direction = ifelse(score > 0, "Activated", "Repressed")
+  ) %>%
+  filter(FDR < 0.05) %>%
+  arrange(score) %>%
+  mutate(
+    source = factor(source, levels = source)
+  )
+```
+
+```{r}
+p <- ggplot(
+  df_plot,
+  aes(
+    x = score,
+    y = source,
+    fill = neglogFDR
+  )
+) +
+  geom_point(shape = 21, color = "black", alpha = 0.9, size = 5) +
+  scale_fill_gradientn(colors = c("#dc6464", "#f29742", "#e9c54f"), name   = "-log10FDR") +
+  theme_bw(base_size = 20) +
+  labs(
+    x = "Activity score (ULM)",
+    y = "Transcription factor"
+  )
+
+p
+
+ggsave(
+  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/TF/TF_activity_dotplot.svg",
+  plot = p,
+  width = 5.5,
+  height = 4,
+  device = "svg"
+)
+```
+
+### View GATA3 targets
+
+Filter only hsa-miR-155-5p regulated TF
+
+
+```{r}
+targets_gata3 <- dorothea_hs %>%
+  dplyr::filter(tf == "GATA3")
+```
+
+```{r}
+targets_deg <- targets_gata3 %>%
+  left_join(
+    gene_df %>%
+      dplyr::select(hgnc_symbol, log2FoldChange, stat, padj),
+    by = c("target" = "hgnc_symbol")
+  ) %>%
+    filter(!is.na(log2FoldChange))
+
+targets_deg <- targets_deg %>%
+  mutate(
+    rel_effect = case_when(
+      mor == 1 & log2FoldChange > 0 ~ "consistent_activation",
+      mor == -1 & log2FoldChange < 0 ~ "consistent_activation",
+      mor == 1 & log2FoldChange < 0 ~ "opposite_to_activation",
+      mor == -1 & log2FoldChange > 0 ~ "opposite_to_activation",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(rel_effect == "consistent_activation")
+```
+
+#### See genes regulated either/by miRNA and TF
+
+```{r}
+mir155_target <- read.xlsx("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/01_target_genes_filtered/mir155_combined_placenta_FINAL.xlsx") # only exp and filtered by placenta, 4445 genes
+targets_mir155_filt_v <- mir155_target$gene
+
+length(targets_mir155_filt_v) # all, exp and non exp, not filtered by placenta, 5707 genes
+
+nrow(targets_gata3) # targets of GATA3, 73 genes
+targets_gata3_v <- targets_gata3$target
+```
+
+```{r}
+mir155_only <- setdiff(targets_mir155_filt_v, targets_gata3_v)
+gata3_only  <- setdiff(targets_gata3_v, targets_mir155_filt_v)
+shared      <- intersect(targets_mir155_filt_v, targets_gata3_v)
+
+length(mir155_only)
+length(gata3_only)
+length(shared)
+```
+
+
+```{r}
+library(ggvenn)
+
+sets_list <- list(
+  "hsa-miR-155-5p targets" = unique(targets_mir155_filt_v),
+  "GATA3 targets" = unique(targets_gata3_v)
+)
+
+ggvenn(
+  sets_list,
+  fill_color = c("#d62828", "#525174"),
+  stroke_size = 0.8,
+  set_name_size = 6
+)
+```
+
+```{r}
+
+```
+
+
+#### Network plot
+
+```{r}
+
+
+gata_net <- targets_deg %>%
+  filter(!is.na(log2FoldChange))
+
+plot_df <- gata_net %>%
+  distinct(target, log2FoldChange) %>%
+  arrange(desc(log2FoldChange)) %>%
+  mutate(
+    id = row_number(),
+    n = n(),
+    angle = 2 * pi * (id - 1) / n,
+    x = cos(angle),
+    y = sin(angle)
+  )
+
+center_df <- data.frame(
+  name = "GATA3",
+  x = 0,
+  y = 0
+)
+
+
+p_rel <- ggplot() +
+  geom_segment(
+    data = plot_df,
+    aes(x = 0, y = 0, xend = x, yend = y),
+    color = "gray70",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = plot_df,
+    aes(x = x, y = y, fill = log2FoldChange),
+    shape = 21,
+    size = 10,
+    color = "black",
+    stroke = 0.3
+  ) +
+  geom_point(
+    data = center_df,
+    aes(x = x, y = y),
+    shape = 21,
+    size = 20,
+    fill = "white",
+    color = "black",
+    stroke = 0.6
+  ) +
+  geom_text(
+    data = plot_df,
+    aes(x = x, y = y, label = target),
+    size = 3
+  )  +
+  geom_text(
+    data = center_df,
+    aes(x = x, y = y, label = name),
+    size = 4
+  ) +
+  scale_fill_gradientn(
+    colours = c("#116eae", "gray95", "#c5383d"),
+    values = scales::rescale(c(-1, 0, 4.5)),
+    limits = c(-1, 4),
+    oob = scales::squish,
+    name = "log2FC"
+  ) +
+  coord_equal() +
+  theme_void(base_size = 14)
+
+p_rel
+ggsave(
+  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/TF/GATA3_network.svg",
+  p_rel,
+  width = 6,
+  height = 6,
+  device = "svg"
+)
+
+```
+
+
+
+## GSEA
+
+```{r}
+mieaa_results <- read.xlsx("/Volumes/Carlita/carla/mirkos-lab/07-miRNA/ miEAA/miEAA - 10 hits.xlsx")
+
+mieaa_results[] <- lapply(mieaa_results, function(x) {
+  gsub('xml:space="preserve">', "", x, fixed = TRUE)
+})
+
+# usar la primera fila como header
+colnames(mieaa_results) <- as.character(unlist(mieaa_results[1, ]))
+
+# quitar la primera fila
+mieaa_results <- mieaa_results[-1, ]
+
+head(mieaa_results)
+```
+
+```{r}
+depleted_df <- mieaa_results %>%
+  filter(Enrichment == "depleted") %>%
+  mutate(
+    Subcategory = gsub("^positive regulation of\\s+", "", Subcategory, ignore.case = TRUE),
+    Subcategory = gsub("^negative regulation of\\s+", "", Subcategory, ignore.case = TRUE),
+    Subcategory = gsub("^positive\\s+", "", Subcategory, ignore.case = TRUE),
+    Subcategory = gsub("^negative\\s+", "", Subcategory, ignore.case = TRUE),
+    `Q-value` = as.numeric(`Q-value`),
+    Observed = as.numeric(Observed),
+    logFDR = -log10(`Q-value`)
+  ) %>%
+  arrange(logFDR)
+
+dep <- ggplot(depleted_df, aes(x = reorder(Subcategory, logFDR), y = logFDR, fill = Observed)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_gradientn(
+    colors = c("#dc6464", "#f29742", "#e9c54f"),
+    name = "# miRNAs"
+  ) +
+  labs(
+    x = NULL,
+    y = "-log10(FDR)"  ) +
+  theme_bw(base_size = 16)
+
+ggsave(
+  "/Volumes/Carlita/carla/mirkos-lab/07-miRNA/Plots/miEAA_depleted.svg",
+  dep,
+  width = 10,
+  height =6,
+  device = "svg"
+)
+
+```
+
+
+
